@@ -1,7 +1,11 @@
 """
 Pipeline Runner  –  Project Aurora (SpeakX)
 ============================================
-Single entry point for the full pipeline.
+Single entry point for the full notification pipeline execution.
+
+This module orchestrates the complete Project Aurora pipeline, which transforms
+raw user data into personalized, bilingual push notifications optimized for
+engagement. It supports flexible stage toggling via config.yaml and CLI arguments.
 
 Reads config.yaml from the project root (or a path you specify with --config)
 and runs all stages in sequence without ever typing flags again:
@@ -11,12 +15,15 @@ and runs all stages in sequence without ever typing flags again:
     python codebase/pipeline.py --skip kb,goals           # skip specific stages
     python codebase/pipeline.py --config my_config.yaml   # use alternate config
 
-Stage order:
+Stage order and dependencies:
     ingest  →  kb  →  segment  →  goals  →  theme  →  template
-                                         ↘
-                                           timing   (independent of theme/template)
+                                           ↘
+                                            timing   (independent of theme/template)
+    
+    schedule (depends on template + timing + segment)
+    learn    (depends on all iteration 0 outputs + experiment_results.csv)
 
-Each stage calls the existing module's entry function directly (no subprocess).
+Each stage calls the existing module's entry function directly (no subprocess calls).
 """
 
 import argparse
@@ -25,7 +32,9 @@ import sys
 import time
 from pathlib import Path
 
-# ── Logging ────────────────────────────────────────────────────────────────────
+# ── Logging Configuration ───────────────────────────────────────────────────────
+# Initialize logging with a consistent format for all pipeline output.
+# Uses timestamps and log levels to help trace execution and debug issues.
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  [%(levelname)s]  %(name)s – %(message)s",
@@ -34,15 +43,32 @@ logging.basicConfig(
 logger = logging.getLogger("aurora.pipeline")
 
 # ── All valid stage names in execution order ───────────────────────────────────
+# This tuple defines the canonical stage order. Any stage not listed here
+# is considered invalid and will trigger an error if specified via CLI.
 STAGE_ORDER = ["ingest", "kb", "segment", "goals", "theme", "template", "timing", "schedule", "learn"]
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Config loading
-# ══════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════════
+# Config Loading Functions
+# ════════════════════════════════════════════════════════════════════════════════
 
 def load_config(config_path: str) -> dict:
-    """Load and return config.yaml as a dict."""
+    """
+    Load and return config.yaml as a dictionary.
+    
+    Args:
+        config_path (str): Path to the YAML configuration file.
+    
+    Returns:
+        dict: Parsed configuration dictionary with all pipeline settings.
+    
+    Raises:
+        SystemExit: If PyYAML is not installed or config file doesn't exist.
+    
+    Notes:
+        - Requires PyYAML to be installed (included in requirements).
+        - All relative paths in the config are resolved from the project root.
+    """
     try:
         import yaml
     except ImportError:
@@ -62,13 +88,25 @@ def load_config(config_path: str) -> dict:
 
 
 def _p(cfg: dict, key: str) -> str:
-    """Shorthand: get a path string from cfg['paths'][key]."""
+    """
+    Shorthand utility: get a path string from cfg['paths'][key].
+    
+    Args:
+        cfg (dict): Configuration dictionary loaded from config.yaml.
+        key (str): The path key to look up (e.g., 'user_profiles', 'segment_goals').
+    
+    Returns:
+        str: The path value associated with the key.
+    
+    Raises:
+        KeyError: If the key is not found in cfg['paths'].
+    """
     return cfg["paths"][key]
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Stage resolution
-# ══════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════════
+# Stage Resolution Functions
+# ════════════════════════════════════════════════════════════════════════════════
 
 def resolve_stages(
     cfg: dict,
@@ -76,15 +114,27 @@ def resolve_stages(
     cli_skip: list[str] | None,
 ) -> dict[str, bool]:
     """
-    Determine which stages to run.
-
-    Priority:
+    Determine which stages to run based on config file and CLI arguments.
+    
+    Implements a priority hierarchy:
     1. If --stages is given, run ONLY those stages (ignore yaml toggles).
-    2. If --skip  is given, start from yaml toggles and disable those stages.
-    3. Otherwise, use yaml toggles as-is.
+    2. If --skip is given, start from yaml toggles and disable those stages.
+    3. Otherwise, use yaml toggles as-is (unknown stages default to True).
+    
+    Args:
+        cfg (dict): Configuration dictionary from config.yaml.
+        cli_stages (list[str] | None): Stages specified via --stages flag (comma-separated).
+        cli_skip (list[str] | None): Stages specified via --skip flag (comma-separated).
+    
+    Returns:
+        dict[str, bool]: Mapping of stage name to whether it should run.
+    
+    Example:
+        >>> stages = resolve_stages(cfg, ["ingest", "segment"], None)
+        >>> # Only ingest and segment will run, all others disabled
     """
     yaml_toggles = cfg.get("stages", {})
-    # Start with yaml defaults (unknown stages default to True)
+    # Start with yaml defaults: if a stage is not in yaml, default to True (run it)
     active = {s: bool(yaml_toggles.get(s, True)) for s in STAGE_ORDER}
 
     if cli_stages:
@@ -92,7 +142,7 @@ def resolve_stages(
         for s in STAGE_ORDER:
             active[s] = s in cli_stages
     elif cli_skip:
-        # --skip disables specific stages, rest stay as yaml says
+        # --skip disables specific stages; rest stay as yaml says
         for s in cli_skip:
             if s in active:
                 active[s] = False
@@ -103,20 +153,42 @@ def resolve_stages(
     return active
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Dependency checks
-# ══════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════════
+# Dependency Checking Functions
+# ════════════════════════════════════════════════════════════════════════════════
 
 def _check_dependencies(cfg: dict, stages: dict[str, bool]) -> None:
     """
-    Warn (and auto-enable) if a stage needs an input that doesn't exist
-    and the stage that produces it is disabled.
+    Warn and auto-enable dependent stages if their input files are missing.
+    
+    This function implements the stage dependency graph. If a stage is enabled
+    but its required input (generated by another stage) is missing and that
+    upstream stage is disabled, this function auto-enables the upstream stage
+    and logs a warning.
+    
+    Dependencies:
+    - segment → needs user_profiles.csv (from ingest)
+    - goals → needs segment_summary.csv + feature_goal_map.json (from segment + kb)
+    - theme → needs user_segments.csv (from segment)
+    - template → needs all of: segment_goals, communication_themes, kb outputs
+    - timing → needs segment_summary.csv + user_segments.csv (from segment)
+    - schedule → needs all of: user_segments, timing_recommendations, message_templates
+    - learn → needs all Iteration 0 outputs + experiment_results.csv
+    
+    Args:
+        cfg (dict): Configuration dictionary.
+        stages (dict[str, bool]): Stage toggle dictionary (modified in-place).
+    
+    Side Effects:
+        - Modifies the stages dict to auto-enable stages if dependencies are missing.
+        - Logs warnings for each auto-enable action.
     """
+    # Cache commonly needed paths to avoid repeated lookups
     profiles_path = Path(_p(cfg, "user_profiles"))
     summary_path  = Path(_p(cfg, "segment_summary"))
     fmap_path     = Path(_p(cfg, "feature_map"))
 
-    # segment needs user_profiles.csv
+    # Dependency: segment needs user_profiles.csv
     if stages.get("segment") and not stages.get("ingest") and not profiles_path.exists():
         logger.warning(
             "'segment' is enabled but user_profiles.csv not found and 'ingest' is disabled. "
@@ -124,19 +196,19 @@ def _check_dependencies(cfg: dict, stages: dict[str, bool]) -> None:
         )
         stages["ingest"] = True
 
-    # goals needs segment_summary.csv
+    # Dependency: goals needs segment_summary.csv + feature_goal_map.json
     if stages.get("goals") and not stages.get("segment") and not summary_path.exists():
         logger.warning(
             "'goals' is enabled but segment_summary.csv not found and 'segment' is disabled. "
             "Auto-enabling 'segment'."
         )
         stages["segment"] = True
-        # segment itself needs profiles
+        # segment itself needs profiles, so ensure ingest is also enabled
         if not profiles_path.exists() and not stages.get("ingest"):
             logger.warning("Auto-enabling 'ingest' (needed by 'segment').")
             stages["ingest"] = True
 
-    # goals needs feature_goal_map.json
+    # Dependency: goals also needs feature_goal_map.json from kb
     if stages.get("goals") and not stages.get("kb") and not fmap_path.exists():
         logger.warning(
             "'goals' is enabled but feature_goal_map.json not found and 'kb' is disabled. "
@@ -144,11 +216,12 @@ def _check_dependencies(cfg: dict, stages: dict[str, bool]) -> None:
         )
         stages["kb"] = True
 
+    # Cache additional paths for theme and template dependencies
     segments_path = Path(_p(cfg, "user_segments"))
     goals_path    = Path(_p(cfg, "segment_goals"))
     themes_path   = Path(_p(cfg, "communication_themes"))
 
-    # theme needs user_segments.csv
+    # Dependency: theme needs user_segments.csv
     if stages.get("theme") and not stages.get("segment") and not segments_path.exists():
         logger.warning(
             "'theme' needs user_segments.csv — auto-enabling 'segment'."
@@ -158,7 +231,7 @@ def _check_dependencies(cfg: dict, stages: dict[str, bool]) -> None:
             logger.warning("Auto-enabling 'ingest' (needed by 'segment').")
             stages["ingest"] = True
 
-    # template needs segment_goals.csv + communication_themes.csv + kb outputs
+    # Dependency: template needs segment_goals.csv, communication_themes.csv, and kb outputs
     if stages.get("template"):
         if not stages.get("goals") and not goals_path.exists():
             logger.warning(
@@ -182,7 +255,7 @@ def _check_dependencies(cfg: dict, stages: dict[str, bool]) -> None:
             )
             stages["kb"] = True
 
-    # timing needs segment_summary.csv + user_segments.csv
+    # Dependency: timing needs segment_summary.csv + user_segments.csv
     if stages.get("timing") and not stages.get("segment"):
         if not summary_path.exists() or not segments_path.exists():
             logger.warning(
@@ -193,7 +266,7 @@ def _check_dependencies(cfg: dict, stages: dict[str, bool]) -> None:
                 logger.warning("Auto-enabling 'ingest' (needed by 'segment').")
                 stages["ingest"] = True
 
-    # schedule needs user_segments.csv, timing_recommendations.csv, message_templates.csv
+    # Dependency: schedule needs user_segments.csv, timing_recommendations.csv, message_templates.csv
     if stages.get("schedule"):
         templates_path = Path(_p(cfg, "message_templates"))
         timing_path    = Path(_p(cfg, "timing_recommendations"))
@@ -216,7 +289,7 @@ def _check_dependencies(cfg: dict, stages: dict[str, bool]) -> None:
                 logger.warning("Auto-enabling 'ingest' (needed by 'segment').")
                 stages["ingest"] = True
 
-    # learn needs all Iteration 0 outputs + experiment_results.csv
+    # Dependency: learn (self-learning loop) needs all Iteration 0 outputs + experiment_results.csv
     if stages.get("learn"):
         exp_path       = Path(_p(cfg, "experiment_results"))
         templates_path = Path(_p(cfg, "message_templates"))
@@ -243,11 +316,21 @@ def _check_dependencies(cfg: dict, stages: dict[str, bool]) -> None:
             stages["timing"] = True
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Stage runners  (each calls the module's entry function directly)
-# ══════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════════
+# Stage Runner Functions
+# ════════════════════════════════════════════════════════════════════════════════
+# Each function calls the corresponding module's entry point with the appropriate
+# configuration paths and parameters. These functions act as adapters between
+# the pipeline orchestrator and the individual stage modules.
 
 def run_ingest(cfg: dict) -> None:
+    """
+    Execute the user data ingestion stage.
+    
+    Validates raw user data, performs KNN imputation for missing values,
+    engineers features (activeness, churn, propensity scores), and outputs
+    a clean, enriched user profile dataset.
+    """
     from user_data_ingestion import run_pipeline
     run_pipeline(
         input_path=_p(cfg, "raw_input"),
@@ -256,6 +339,14 @@ def run_ingest(cfg: dict) -> None:
 
 
 def run_kb(cfg: dict) -> None:
+    """
+    Execute the knowledge base ingestion stage.
+    
+    Parses knowledge_bank.md and generates three structured JSON files:
+    - company_north_star.json: Core company values and objectives
+    - allowed_tone_hook_matrix.json: Permissible tone/hook combinations per segment
+    - feature_goal_map.json: Maps user features to business goals
+    """
     from kb_ingestion import run_kb_ingestion
     run_kb_ingestion(
         kb_path=_p(cfg, "knowledge_bank"),
@@ -264,6 +355,16 @@ def run_kb(cfg: dict) -> None:
 
 
 def run_segment(cfg: dict) -> None:
+    """
+    Execute the user segmentation stage.
+    
+    Applies K-Means clustering (default k=8) to user profiles, generating:
+    - user_segments.csv: User-to-segment assignments
+    - segment_summary.csv: Aggregate statistics per segment
+    - segmentation_plots.png: Visualization of clusters
+    
+    Also derives decision-tree rules for segment interpretation.
+    """
     from segmentation import run_segmentation
     run_segmentation(
         input_path=_p(cfg, "user_profiles"),
@@ -275,6 +376,13 @@ def run_segment(cfg: dict) -> None:
 
 
 def run_goals(cfg: dict) -> None:
+    """
+    Execute the goal builder stage.
+    
+    Uses Gemini LLM to synthesize business goals for each segment, considering
+    segment characteristics, north star values, and feature mappings.
+    Outputs: segment_goals.csv with LLM-derived goals per segment.
+    """
     from goal_builder import run_goal_builder
     run_goal_builder(
         feature_map_path=_p(cfg, "feature_map"),
@@ -285,6 +393,13 @@ def run_goals(cfg: dict) -> None:
 
 
 def run_theme(cfg: dict) -> None:
+    """
+    Execute the theme engine stage.
+    
+    Assigns Octalysis-aligned engagement themes (e.g., Epic Meaning, Progress)
+    to each segment based on their characteristics and goals.
+    Outputs: communication_themes.csv with theme assignments.
+    """
     from theme_engine import run_theme_engine
     run_theme_engine(
         segments_path=_p(cfg, "user_segments"),
@@ -294,6 +409,14 @@ def run_theme(cfg: dict) -> None:
 
 
 def run_template(cfg: dict) -> None:
+    """
+    Execute the template generator stage.
+    
+    Creates 5 bilingual (EN/HI) message variants per segment × time-unit × theme.
+    Uses Gemini to generate personalized, tone-aligned templates respecting
+    allowed tone/hook combinations from the knowledge base.
+    Outputs: message_templates.csv with template variants.
+    """
     from template_generator import run_template_generator
     run_template_generator(
         goals_path=_p(cfg, "segment_goals"),
@@ -305,6 +428,13 @@ def run_template(cfg: dict) -> None:
 
 
 def run_timing(cfg: dict) -> None:
+    """
+    Execute the timing optimizer stage.
+    
+    Computes optimal notification delivery windows and expected click-through rates
+    for each segment, balancing engagement patterns with frequency constraints.
+    Outputs: timing_recommendations.csv with window allocations and CTR forecasts.
+    """
     from timing_optimizer import run_timing_optimizer
     run_timing_optimizer(
         summary_path=_p(cfg, "segment_summary"),
@@ -314,6 +444,14 @@ def run_timing(cfg: dict) -> None:
 
 
 def run_schedule(cfg: dict) -> None:
+    """
+    Execute the schedule generator stage.
+    
+    Combines user segments, timing recommendations, and message templates
+    to create individual-level notification schedules, respecting frequency caps
+    and optimizing for overall engagement.
+    Outputs: user_notification_schedule.csv with per-user notification plans.
+    """
     from schedule_generator import run_schedule_generator
     run_schedule_generator(
         segments_path=_p(cfg, "user_segments"),
@@ -324,6 +462,23 @@ def run_schedule(cfg: dict) -> None:
 
 
 def run_learn(cfg: dict) -> None:
+    """
+    Execute the learning engine stage (Iteration 1: Self-Learning Loop).
+    
+    Reads experiment_results.csv (Iteration 0 performance feedback) and:
+    - Preserves templates/timing for GOOD performers (no LLM calls)
+    - Improves NEUTRAL templates using Gemini (with original as reference)
+    - Redesigns BAD templates from scratch (suppresses original via UCB = -1)
+    - Applies EMA timing updates (alpha=0.70)
+    - Scores all templates using UCB1 multi-armed bandit (c=0.15)
+    
+    Outputs to iteration_1_after_learning/:
+    - message_templates.csv (refined)
+    - timing_recommendations.csv (updated)
+    - ucb_scores.csv (bandit scores)
+    - user_notification_schedule.csv (regenerated)
+    - learning_delta_report.csv (performance deltas)
+    """
     from learning_engine import run_learning_engine
     run_learning_engine(
         experiment_path=_p(cfg, "experiment_results"),
@@ -338,7 +493,11 @@ def run_learn(cfg: dict) -> None:
     )
 
 
-# Stage function registry (in execution order)
+# ════════════════════════════════════════════════════════════════════════════════
+# Stage Registry and Metadata
+# ════════════════════════════════════════════════════════════════════════════════
+
+# Maps stage name to its runner function for dynamic dispatch
 STAGE_RUNNERS = {
     "ingest":   run_ingest,
     "kb":       run_kb,
@@ -351,6 +510,7 @@ STAGE_RUNNERS = {
     "learn":    run_learn,
 }
 
+# Display labels for each stage (used in console output)
 STAGE_LABELS = {
     "ingest":   "USER INGESTION   →  codebase/pipeline_cache/user_profiles.csv",
     "kb":       "KB INGESTION     →  iteration_0_before_learning/ (3 JSONs)",
@@ -364,14 +524,22 @@ STAGE_LABELS = {
 }
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Pretty printing helpers
-# ══════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════════
+# Console Output Formatting Functions
+# ════════════════════════════════════════════════════════════════════════════════
 
-W = 68  # banner width
+# Banner width in characters for consistent alignment
+W = 68
 
 
 def _banner(cfg_path: str, stages: dict[str, bool]) -> None:
+    """
+    Print the opening banner showing pipeline configuration and enabled stages.
+    
+    Args:
+        cfg_path (str): Path to the config file being used.
+        stages (dict[str, bool]): Mapping of stage names to whether they are enabled.
+    """
     enabled  = [s for s in STAGE_ORDER if stages.get(s)]
     disabled = [s for s in STAGE_ORDER if not stages.get(s)]
     ticks    = "  ".join(f"{s} ✓" for s in enabled)
@@ -385,6 +553,14 @@ def _banner(cfg_path: str, stages: dict[str, bool]) -> None:
 
 
 def _stage_header(n: int, total: int, name: str) -> None:
+    """
+    Print a header before each stage execution.
+    
+    Args:
+        n (int): Current stage number (1-indexed).
+        total (int): Total number of stages to run.
+        name (str): Stage name.
+    """
     label = STAGE_LABELS.get(name, name.upper())
     print(f"\n{'─' * W}")
     print(f"  STAGE {n}/{total}: {label}")
@@ -392,10 +568,32 @@ def _stage_header(n: int, total: int, name: str) -> None:
 
 
 def _stage_done(name: str, elapsed: float) -> None:
+    """
+    Print a completion message after each stage finishes.
+    
+    Args:
+        name (str): Stage name.
+        elapsed (float): Elapsed time in seconds.
+    """
     print(f"  ✓ Stage '{name}' complete in {elapsed:.1f}s")
 
 
 def _final_banner(stages: dict[str, bool], cfg: dict, total_elapsed: float) -> None:
+    """
+    Print the final summary banner listing all deliverables and their locations.
+    
+    Organized into three categories:
+    - Task 1 Deliverables: Core segmentation and goals
+    - Task 2 Deliverables: Message personalization and scheduling
+    - Task 3 Deliverables (if 'learn' ran): Iteration 1 refined outputs
+    - Intermediate Outputs: Cache files used internally
+    
+    Args:
+        stages (dict[str, bool]): Mapping of stage names to whether they ran.
+        cfg (dict): Configuration dictionary.
+        total_elapsed (float): Total pipeline runtime in seconds.
+    """
+    # Define which stages produce which deliverables
     DELIVERABLES = [
         ("kb",      "north_star",      "company_north_star.json"),
         ("kb",      "tone_matrix",     "allowed_tone_hook_matrix.json"),
@@ -424,6 +622,7 @@ def _final_banner(stages: dict[str, bool], cfg: dict, total_elapsed: float) -> N
     ]
 
     def _print_group(items):
+        """Helper to print a group of deliverables with existence check."""
         for stage, path_key, label in items:
             if stages.get(stage):
                 path = _p(cfg, path_key)
@@ -448,11 +647,26 @@ def _final_banner(stages: dict[str, bool], cfg: dict, total_elapsed: float) -> N
     print("═" * W + "\n")
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Main
-# ══════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════════
+# Main Pipeline Execution Function
+# ════════════════════════════════════════════════════════════════════════════════
 
 def main() -> None:
+    """
+    Main entry point for the pipeline runner.
+    
+    1. Parses command-line arguments
+    2. Resolves config path relative to project root
+    3. Loads and validates configuration
+    4. Determines which stages to run (with dependency checking)
+    5. Executes stages in order with timing and error handling
+    6. Prints final summary banner
+    
+    Flow:
+        Parse CLI args → Load config → Resolve stages → Check dependencies
+        → For each active stage: Run → Time → Report
+        → Print final summary
+    """
     args = _parse_args()
 
     # Resolve config path relative to project root (one level up from codebase/)
@@ -466,17 +680,17 @@ def main() -> None:
 
     cfg = load_config(str(config_path))
 
-    # Validate k
+    # Validate segmentation k parameter
     k = int(cfg.get("segmentation", {}).get("k", 8))
     if not (6 <= k <= 12):
         print(f"ERROR: segmentation.k in config must be 6-12, got {k}")
         sys.exit(1)
 
-    # Parse CLI overrides
+    # Parse CLI overrides for stage selection
     cli_stages = [s.strip() for s in args.stages.split(",")] if args.stages else None
     cli_skip   = [s.strip() for s in args.skip.split(",")]   if args.skip   else None
 
-    # Validate stage names
+    # Validate that specified stage names are valid
     for name_list, flag in [(cli_stages, "--stages"), (cli_skip, "--skip")]:
         if name_list:
             invalid = [s for s in name_list if s not in STAGE_ORDER]
@@ -485,16 +699,20 @@ def main() -> None:
                 print(f"       Valid stages: {', '.join(STAGE_ORDER)}")
                 sys.exit(1)
 
+    # Resolve which stages to run and check dependencies
     stages = resolve_stages(cfg, cli_stages, cli_skip)
     _check_dependencies(cfg, stages)
 
+    # Get list of active stages in canonical order
     active_stages = [s for s in STAGE_ORDER if stages[s]]
     if not active_stages:
         print("No stages enabled. Check config.yaml stages: section or --stages flag.")
         sys.exit(0)
 
+    # Print opening banner
     _banner(str(config_path), stages)
 
+    # Execute stages with timing and error handling
     total_start = time.time()
     total_count = len(active_stages)
 
@@ -502,6 +720,7 @@ def main() -> None:
         _stage_header(i, total_count, stage)
         t0 = time.time()
         try:
+            # Call the stage runner function
             STAGE_RUNNERS[stage](cfg)
         except Exception as e:
             print(f"\n  ✗ Stage '{stage}' FAILED: {e}")
@@ -509,14 +728,26 @@ def main() -> None:
             sys.exit(1)
         _stage_done(stage, time.time() - t0)
 
+    # Print final summary with all deliverables
     _final_banner(stages, cfg, time.time() - total_start)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# CLI
-# ══════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════════
+# Command-Line Argument Parsing
+# ════════════════════════════════════════════════════════════════════════════════
 
 def _parse_args() -> argparse.Namespace:
+    """
+    Parse and return command-line arguments.
+    
+    Supports:
+    - --config / -c: Path to config YAML (relative to project root)
+    - --stages: Comma-separated list of stages to run (overrides yaml)
+    - --skip: Comma-separated list of stages to skip (applied on top of yaml)
+    
+    Returns:
+        argparse.Namespace: Parsed arguments object.
+    """
     p = argparse.ArgumentParser(
         description="Project Aurora – single-command pipeline runner",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -550,6 +781,10 @@ Examples:
     )
     return p.parse_args()
 
+
+# ════════════════════════════════════════════════════════════════════════════════
+# Script Entry Point
+# ════════════════════════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
     main()
